@@ -14,7 +14,7 @@ describe("issue #2023 queued slash-command follow-up", () => {
 		}
 	});
 
-	it("treats extension-origin queued slash-command follow-ups as raw user text instead of dispatching the command", async () => {
+	it("dispatches extension-origin queued slash-command follow-ups instead of sending them to the model", async () => {
 		let extensionApi: ExtensionAPI | undefined;
 		const commandRuns: string[] = [];
 		let releaseToolExecution: (() => void) | undefined;
@@ -73,8 +73,8 @@ describe("issue #2023 queued slash-command follow-up", () => {
 		releaseToolExecution?.();
 		await promptPromise;
 
-		expect(commandRuns).toEqual([]);
-		expect(getUserTexts(harness)).toEqual(["start", "/testcmd queued"]);
-		expect(getAssistantTexts(harness)).toContain("queued follow-up handled by model");
+		expect(commandRuns).toEqual(["queued"]);
+		expect(getUserTexts(harness)).toEqual(["start"]);
+		expect(getAssistantTexts(harness).filter(Boolean)).toEqual(["first turn complete"]);
 	});
 });

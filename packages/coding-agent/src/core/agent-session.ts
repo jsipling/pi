@@ -279,6 +279,8 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
+	/** Extension slash commands queued as follow-ups. These execute after agent_end instead of entering LLM context. */
+	private _followUpExtensionCommands: string[] = [];
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 
@@ -1008,6 +1010,17 @@ export class AgentSession {
 			return true;
 		}
 
+		const queuedCommand = this._followUpExtensionCommands.shift();
+		if (queuedCommand) {
+			const followUpIndex = this._followUpMessages.indexOf(queuedCommand);
+			if (followUpIndex !== -1) {
+				this._followUpMessages.splice(followUpIndex, 1);
+				this._emitQueueUpdate();
+			}
+			await this._tryExecuteExtensionCommand(queuedCommand);
+			return false;
+		}
+
 		// The agent loop drains both queues before emitting agent_end. Any messages
 		// here were queued by agent_end extension handlers and need a continuation.
 		return this.agent.hasQueuedMessages();
@@ -1399,6 +1412,21 @@ export class AgentSession {
 			if (images.length === 0) images = undefined;
 		}
 
+		if (!images && text.startsWith("/") && options?.deliverAs === "followUp") {
+			const spaceIndex = text.indexOf(" ");
+			const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
+			if (this._extensionRunner.getCommand(commandName)) {
+				if (this.isStreaming) {
+					this._followUpExtensionCommands.push(text);
+					this._followUpMessages.push(text);
+					this._emitQueueUpdate();
+				} else {
+					await this._tryExecuteExtensionCommand(text);
+				}
+				return;
+			}
+		}
+
 		// Use prompt() with expandPromptTemplates: false to skip command handling and template expansion
 		await this.prompt(text, {
 			expandPromptTemplates: false,
@@ -1418,6 +1446,7 @@ export class AgentSession {
 		const followUp = [...this._followUpMessages];
 		this._steeringMessages = [];
 		this._followUpMessages = [];
+		this._followUpExtensionCommands = [];
 		this.agent.clearAllQueues();
 		this._emitQueueUpdate();
 		return { steering, followUp };
