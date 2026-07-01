@@ -1010,20 +1010,34 @@ export class AgentSession {
 			return true;
 		}
 
-		const queuedCommand = this._followUpExtensionCommands.shift();
-		if (queuedCommand) {
-			const followUpIndex = this._followUpMessages.indexOf(queuedCommand);
-			if (followUpIndex !== -1) {
-				this._followUpMessages.splice(followUpIndex, 1);
-				this._emitQueueUpdate();
-			}
-			await this._tryExecuteExtensionCommand(queuedCommand);
+		if (await this._dispatchQueuedFollowUpExtensionCommand()) {
 			return false;
 		}
 
 		// The agent loop drains both queues before emitting agent_end. Any messages
 		// here were queued by agent_end extension handlers and need a continuation.
 		return this.agent.hasQueuedMessages();
+	}
+
+	private async _dispatchQueuedFollowUpExtensionCommand(): Promise<boolean> {
+		const queuedCommand = this._followUpExtensionCommands.shift();
+		if (!queuedCommand) {
+			return false;
+		}
+
+		const followUpIndex = this._followUpMessages.indexOf(queuedCommand);
+		if (followUpIndex !== -1) {
+			this._followUpMessages.splice(followUpIndex, 1);
+			this._emitQueueUpdate();
+		}
+		await this._tryExecuteExtensionCommand(queuedCommand);
+		return true;
+	}
+
+	private _queueFollowUpExtensionCommand(text: string): void {
+		this._followUpExtensionCommands.push(text);
+		this._followUpMessages.push(text);
+		this._emitQueueUpdate();
 	}
 
 	/**
@@ -1184,28 +1198,46 @@ export class AgentSession {
 		await this._runAgentPrompt(messages);
 	}
 
+	private _parseSlashCommand(text: string): { commandName: string; args: string } | undefined {
+		if (!text.startsWith("/")) {
+			return undefined;
+		}
+
+		const spaceIndex = text.indexOf(" ");
+		return {
+			commandName: spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex),
+			args: spaceIndex === -1 ? "" : text.slice(spaceIndex + 1),
+		};
+	}
+
+	private _getExtensionCommandName(text: string): string | undefined {
+		const parsed = this._parseSlashCommand(text);
+		if (!parsed || !this._extensionRunner.getCommand(parsed.commandName)) {
+			return undefined;
+		}
+		return parsed.commandName;
+	}
+
 	/**
 	 * Try to execute an extension command. Returns true if command was found and executed.
 	 */
 	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
-		// Parse command name and args
-		const spaceIndex = text.indexOf(" ");
-		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
+		const parsed = this._parseSlashCommand(text);
+		if (!parsed) return false;
 
-		const command = this._extensionRunner.getCommand(commandName);
+		const command = this._extensionRunner.getCommand(parsed.commandName);
 		if (!command) return false;
 
 		// Get command context from extension runner (includes session control methods)
 		const ctx = this._extensionRunner.createCommandContext();
 
 		try {
-			await command.handler(args, ctx);
+			await command.handler(parsed.args, ctx);
 			return true;
 		} catch (err) {
 			// Emit error via extension runner
 			this._extensionRunner.emitError({
-				extensionPath: `command:${commandName}`,
+				extensionPath: `command:${parsed.commandName}`,
 				event: "command",
 				error: err instanceof Error ? err.message : String(err),
 			});
@@ -1323,11 +1355,8 @@ export class AgentSession {
 	 * Throw an error if the text is an extension command.
 	 */
 	private _throwIfExtensionCommand(text: string): void {
-		const spaceIndex = text.indexOf(" ");
-		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-		const command = this._extensionRunner.getCommand(commandName);
-
-		if (command) {
+		const commandName = this._getExtensionCommandName(text);
+		if (commandName !== undefined) {
 			throw new Error(
 				`Extension command "/${commandName}" cannot be queued. Use prompt() or execute the command when not streaming.`,
 			);
@@ -1412,19 +1441,13 @@ export class AgentSession {
 			if (images.length === 0) images = undefined;
 		}
 
-		if (!images && text.startsWith("/") && options?.deliverAs === "followUp") {
-			const spaceIndex = text.indexOf(" ");
-			const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-			if (this._extensionRunner.getCommand(commandName)) {
-				if (this.isStreaming) {
-					this._followUpExtensionCommands.push(text);
-					this._followUpMessages.push(text);
-					this._emitQueueUpdate();
-				} else {
-					await this._tryExecuteExtensionCommand(text);
-				}
-				return;
+		if (!images && options?.deliverAs === "followUp" && this._getExtensionCommandName(text) !== undefined) {
+			if (this.isStreaming) {
+				this._queueFollowUpExtensionCommand(text);
+			} else {
+				await this._tryExecuteExtensionCommand(text);
 			}
+			return;
 		}
 
 		// Use prompt() with expandPromptTemplates: false to skip command handling and template expansion
